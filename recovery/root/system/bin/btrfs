@@ -1,0 +1,11 @@
+#!/system/bin/sh
+
+# btrfs (inspect/check/repair/scrub), from the btrfs-progs 6.2 Debian arm64 build. It is
+# a glibc binary, so it runs on the glibc loader and libc that /system/lib64/luks2
+# already ships for cryptsetup; the btrfs-progs libraries live in
+# /system/lib64/btrfs.
+[ -e /dev/btrfs-control ] || mknod /dev/btrfs-control c 10 234 2>/dev/null
+
+exec /system/lib64/luks2/ld-linux-aarch64.so.1 \
+    --library-path /system/lib64/btrfs:/system/lib64/luks2 \
+    /system/bin/btrfs.real "$@"
