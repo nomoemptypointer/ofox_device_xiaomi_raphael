@@ -1,0 +1,69 @@
+#!/system/bin/sh
+#
+# Unlock the LUKS2 container that holds /data and expose it as /dev/mapper/ofox_luks2.
+#
+# Called from TWPartition::Decrypt_LUKS2() in bootable/recovery with the path of a 0600
+# file holding the passphrase, so the passphrase never appears in argv.
+#
+# The cryptsetup binary comes from
+# https://github.com/DavidDharma/LVM2_Cryptsetup_LUKS_for_Recovery_Android_TWRP_OrangeFox_Droidian
+# (cryptsetup 2.7.5, arm64). It is a glibc build, so it is run through the aarch64 loader
+# shipped next to it when /system/bin/cryptsetup is not a self-contained binary.
+
+KEYFILE="$1"
+MAPPER="ofox_luks2"
+DEV="/dev/block/bootdevice/by-name/userdata"
+
+[ -e "$DEV" ] || DEV="/dev/block/by-name/userdata"
+
+# Second argument overrides the container device; used by the on-device self-test.
+[ -n "$2" ] && DEV="$2"
+
+if [ ! -e "$DEV" ]; then
+    echo "E: userdata block device not found"
+    exit 1
+fi
+
+if [ -z "$KEYFILE" ] || [ ! -f "$KEYFILE" ]; then
+    echo "E: no passphrase file given"
+    exit 1
+fi
+
+CS=""
+LOADER=""
+if [ -x /system/bin/cryptsetup ]; then
+    CS="/system/bin/cryptsetup"
+elif [ -x /system/bin/cryptsetup.real ] && [ -x /system/lib64/luks2/ld-linux-aarch64.so.1 ]; then
+    CS="/system/bin/cryptsetup.real"
+    LOADER="/system/lib64/luks2/ld-linux-aarch64.so.1 --library-path /system/lib64/luks2"
+fi
+
+if [ -z "$CS" ]; then
+    echo "E: cryptsetup is missing from the ramdisk"
+    exit 1
+fi
+
+# recovery's init does not create the device-mapper control node, and every libdevmapper
+# call fails without it.
+if [ ! -e /dev/mapper/control ]; then
+    mkdir -p /dev/mapper
+    mknod /dev/mapper/control c 10 236
+    chmod 0666 /dev/mapper/control
+fi
+
+# cryptsetup keeps its lock files here and refuses to run when the directory is missing.
+[ -d /run/cryptsetup ] || mkdir -p /run/cryptsetup
+
+# A previous failed attempt can leave the mapping behind; close it before reopening.
+if [ -e "/dev/mapper/$MAPPER" ]; then
+    $LOADER $CS close "$MAPPER" >/dev/null 2>&1
+fi
+
+$LOADER $CS luksOpen --key-file "$KEYFILE" "$DEV" "$MAPPER" || exit 1
+
+if [ ! -b "/dev/mapper/$MAPPER" ]; then
+    echo "E: /dev/mapper/$MAPPER did not appear after luksOpen"
+    exit 1
+fi
+
+exit 0

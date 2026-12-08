@@ -38,8 +38,31 @@ rom_has_dynamic_partitions() {
     echo "0";
 }
 
+luks2_container() {
+    local blk="/dev/block/bootdevice/by-name/userdata";
+
+    # A bare LUKS2 container starts with "LUKS" followed by 0xBA 0xBE. Testing that magic
+    # is enough here: a LUKS2 container has no Android crypto footer to look for, and the
+    # Android fstabs this script merges belong to ROMs without a LUKS2 header.
+    [ -e "$blk" ] || blk="/dev/block/by-name/userdata";
+
+    if [ -e "$blk" ] && [ "$(dd if="$blk" bs=1 count=4 2>/dev/null)" = "LUKS" ]; then
+        echo "1";
+        return;
+    fi
+
+    echo "0";
+}
+
 process_fstab_files() {
-    if [ "$(rom_has_dynamic_partitions)" = "1" ]; then
+    if [ "$(luks2_container)" = "1" ]; then
+        echo "merge-fstab: LUKS2 container on userdata - recovery unlocks it itself" > /dev/kmsg;
+        echo >> /system/etc/recovery.fstab;
+        cat /system/etc/recovery-luks2.fstab >> /system/etc/recovery.fstab;
+        # A mainline install ships no Android fstab, and the Android crypto flags in
+        # one would hand /data to vold, which cannot read a LUKS2 header.
+        true > /system/etc/skip-additional-fstab;
+    elif [ "$(rom_has_dynamic_partitions)" = "1" ]; then
         echo "merge-fstab: Loading FBEv2 fstab." > /dev/kmsg;
         echo >> /system/etc/recovery.fstab;
         for p in system system_ext product vendor odm; do

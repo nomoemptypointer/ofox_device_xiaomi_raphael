@@ -93,7 +93,21 @@ if [ "$1" = "$FDEVICE" -o "$FOX_BUILD_DEVICE" = "$FDEVICE" ]; then
             exit 1
         fi
     fi
-    unset FOX_TREE_DIR FOX_VOLD_DIR FOX_VOLD_PATCH FOX_RECOVERY_DIR FOX_RECOVERY_PATCH
+
+    # /data as a bare LUKS2 container (mainline Linux ROMs) needs the recovery prompt to
+    # unlock it: TWRP's crypto flags only cover Android FDE/FBE.
+    FOX_LUKS2_PATCH="$FOX_TREE_DIR/patches/bootable/recovery/0002-partition-LUKS2-decrypt-prompt.patch"
+    if git -C "$FOX_RECOVERY_DIR" apply --reverse --check "$FOX_LUKS2_PATCH" >/dev/null 2>&1; then
+        echo "I: recovery LUKS2 decrypt patch already applied"
+    elif git -C "$FOX_RECOVERY_DIR" apply "$FOX_LUKS2_PATCH"; then
+        echo "I: recovery LUKS2 decrypt patch applied"
+    else
+        echo "E: FAILED to apply $FOX_LUKS2_PATCH - LUKS2 decryption will not work"
+        if [ "${GITHUB_ACTIONS:-}" = true ]; then
+            exit 1
+        fi
+    fi
+    unset FOX_TREE_DIR FOX_VOLD_DIR FOX_VOLD_PATCH FOX_RECOVERY_DIR FOX_RECOVERY_PATCH FOX_LUKS2_PATCH
 else
     if [ -z "$FOX_BUILD_DEVICE" -a -z "$BASH_SOURCE" ]; then
         echo "I: This script requires bash. Not processing the $FDEVICE $(basename $0)"

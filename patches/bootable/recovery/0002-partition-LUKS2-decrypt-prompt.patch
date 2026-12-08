@@ -1,0 +1,161 @@
+diff --git a/partition.cpp b/b/partition.cpp
+index ef691b5..13718e5 100644
+--- a/partition.cpp
++++ b/partition.cpp
+@@ -706,6 +706,26 @@ void TWPartition::Setup_Data_Partition(bool Display_Error) {
+ 		Setup_Data_Media();
+ 	#endif
+ 	Can_Be_Encrypted = true;
++
++	// Mainline Linux ROMs (postmarketOS, Droidian, Ubuntu Touch) store /data as a bare
++	// LUKS2 container: there is no Android crypto footer and no FBE key directory, so
++	// every vold path below would report "unable to find crypto footer" and never ask
++	// for the passphrase. Mark the partition encrypted first, so recovery shows its
++	// normal password page, and let Decrypt_Device() unlock the container itself.
++	if (Is_LUKS2()) {
++		LOGINFO("LUKS2: '%s' is an encrypted LUKS2 container\n", Actual_Block_Device.c_str());
++		Is_Encrypted = true;
++		Is_Decrypted = false;
++		Can_Be_Mounted = true;
++		Has_Data_Media = false;
++		DataManager::SetValue(TW_IS_ENCRYPTED, 1);
++		DataManager::SetValue(TW_IS_DECRYPTED, 0);
++		DataManager::SetValue(TW_IS_FBE, 0);
++		DataManager::SetValue(TW_CRYPTO_PASSWORD, "");
++		DataManager::SetValue(FOX_ENCRYPTED_DEVICE, "1");
++		return;
++	}
++
+ 	char crypto_blkdev[255];
+ 	property_get("ro.crypto.fs_crypto_blkdev", crypto_blkdev, "error");
+ 	if (strcmp(crypto_blkdev, "error") != 0) {
+@@ -2224,6 +2244,91 @@ string TWPartition::Backup_Method_By_Name() {
+ 	return "ERROR!";
+ }
+ 
++#ifndef TW_LUKS2_MAPPER_NAME
++#define TW_LUKS2_MAPPER_NAME "ofox_luks2"
++#endif
++
++// A LUKS2 container starts with the six byte magic "LUKS" 0xBA 0xBE at offset 0. The
++// secondary header ("SKUL") lives inside the header area at a size dependent offset,
++// so the primary magic is all that is needed to recognise the container.
++// Reading the magic is the only reliable test: an Android encrypted /data has a crypto
++// footer or a key directory, a LUKS2 container has neither.
++bool TWPartition::Is_LUKS2() {
++	if (Mount_Point != "/data")
++		return false;
++
++	Find_Actual_Block_Device();
++	const string dev = Actual_Block_Device;
++	if (dev.empty() || !TWFunc::Path_Exists(dev))
++		return false;
++
++	char magic[6] = {0};
++	int fd = open(dev.c_str(), O_RDONLY);
++	if (fd < 0)
++		return false;
++	ssize_t got = read(fd, magic, sizeof(magic));
++	close(fd);
++	if (got != (ssize_t)sizeof(magic))
++		return false;
++
++	return memcmp(magic, "LUKS\xba\xbe", sizeof(magic)) == 0;
++}
++
++// The passphrase is handed to the helper in a 0600 file on tmpfs instead of argv,
++// because /proc/<pid>/cmdline is readable and recovery keeps its log around.
++// /system/bin/ofox-luks2-unlock runs cryptsetup and leaves the mapping at
++// /dev/mapper/<TW_LUKS2_MAPPER_NAME>.
++bool TWPartition::Decrypt_LUKS2(string Password) {
++	const string keyfile = "/tmp/luks2_passphrase";
++	const string mapper = "/dev/mapper/" TW_LUKS2_MAPPER_NAME;
++	string result;
++
++	FILE* fp = fopen(keyfile.c_str(), "wb");
++	if (fp == NULL) {
++		LOGERR("LUKS2: cannot create '%s': %s\n", keyfile.c_str(), strerror(errno));
++		return false;
++	}
++	fwrite(Password.data(), 1, Password.size(), fp);
++	fclose(fp);
++	chmod(keyfile.c_str(), 0600);
++
++	int rc = TWFunc::Exec_Cmd("/system/bin/ofox-luks2-unlock " + keyfile, result, true);
++	unlink(keyfile.c_str());
++	LOGINFO("LUKS2: unlock exit code %i, output: %s\n", rc, result.c_str());
++	if (rc != 0)
++		return false;
++
++	// From here on the mapper is /data: backups, restores and wipes follow it, because
++	// the raw partition holds the container, not a filesystem.
++	Decrypted_Block_Device = mapper;
++	Is_Encrypted = true;
++	Is_Decrypted = true;
++	Can_Be_Mounted = true;
++	Use_Original_Path = false;
++	Alternate_Block_Device = "";
++	Primary_Block_Device = mapper;
++	Find_Actual_Block_Device();
++
++	// The LUKS2 header does not record which filesystem is inside and mainline installs
++	// use either ext4 or f2fs, so fall back to the other type before giving up.
++	if (!Mount(false)) {
++		const string other = (Current_File_System == "f2fs") ? "ext4" : "f2fs";
++		LOGINFO("LUKS2: mounting %s as %s failed, retrying as %s\n",
++			mapper.c_str(), Current_File_System.c_str(), other.c_str());
++		Current_File_System = other;
++		if (!Mount(false)) {
++			LOGERR("LUKS2: %s does not mount as ext4 or f2fs\n", mapper.c_str());
++			return false;
++		}
++	}
++	UnMount(false);
++
++	DataManager::SetValue(TW_IS_ENCRYPTED, 0);
++	DataManager::SetValue(TW_IS_DECRYPTED, 1);
++	property_set("twrp.decrypt.done", "true");
++	return true;
++}
++
+ bool TWPartition::Decrypt(string Password) {
+ 	LOGINFO("STUB TWPartition::Decrypt, password: '%s'\n", Password.c_str());
+ 	// Is this needed?
+diff --git a/partitionmanager.cpp b/b/partitionmanager.cpp
+index b52a7d4..ea9b283 100644
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -2327,6 +2327,20 @@ void TWPartitionManager::Check_Users_Decryption_Status() {
+ 
+ int TWPartitionManager::Decrypt_Device(string Password, int user_id) {
+ #ifdef TW_INCLUDE_CRYPTO
++  // LUKS2 bypasses vold and keystore entirely: the passphrase unlocks a dm-crypt
++  // container and /data becomes a device-mapper node.
++  {
++    TWPartition *Luks2_Data = Find_Partition_By_Path("/data");
++    if (Luks2_Data && Luks2_Data->Is_LUKS2()) {
++      if (Luks2_Data->Decrypt_LUKS2(Password)) {
++        gui_msg("luks2_decrypt_success=LUKS2 container unlocked.");
++        return 0;
++      }
++      gui_err("luks2_decrypt_fail=Unable to unlock the LUKS2 container.");
++      return -1;
++    }
++  }
++
+   char crypto_blkdev[PROPERTY_VALUE_MAX];
+   std::vector < TWPartition * >::iterator iter;
+ 
+diff --git a/partitions.hpp b/b/partitions.hpp
+index ea1f80b..213189d 100644
+--- a/partitions.hpp
++++ b/partitions.hpp
+@@ -178,6 +178,8 @@ public:
+ 	std::string Get_Backup_FileName();                                        // Get the backup filename for the partition
+ 	string Get_Backup_Name();                                                 // Get Backup_Name for partition
+ 	bool Decrypt_FBE_DE();                                                    // If FBE is present, backup exclusions are set up and DE decrypt is attempted
++	bool Is_LUKS2();                                                          // Returns true when userdata holds a LUKS2 container
++	bool Decrypt_LUKS2(string Password);                                      // Unlocks a bare LUKS2 container and mounts it on Mount_Point
+ 	std::string Get_Display_Name();                                           // Get the display name in the gui for the partition
+ 	bool Is_SlotSelect();                                                     // Return whether the partition is a slot partition or not
+ 	bool Get_Super_Status();						  // Returns true if partition is a super volume mounted partitions

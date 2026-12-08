@@ -1,0 +1,11 @@
+# Android fstab file.
+# The filesystem that contains the filesystem checker binary (typically /system) cannot
+# specify MF_CHECK, and must come before any filesystems that do specify MF_CHECK
+
+#<src>                                  <mnt_point>     <type>      <mnt_flags and options>  <fs_mgr_flags>
+# /data lives inside a LUKS2 container: the mapper device only exists after the passphrase
+# is entered, and the filesystem type is only known once the container is open. Recovery
+# unlocks the container itself (see patches/bootable/recovery/0002-*), so no fileencryption,
+# metadata_encryption or wrappedkey flags belong on this line - those would hand /data to
+# vold, which cannot read a LUKS2 header.
+/dev/block/bootdevice/by-name/userdata  /data           ext4        noatime,nosuid,nodev,barrier=1  wait
